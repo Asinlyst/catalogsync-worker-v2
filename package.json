@@ -1,0 +1,12 @@
+{
+  "name": "catalogsync-worker-v2",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CatalogSync Worker V2 — US product detail validator & sync worker (R2-only)",
+  "main": "worker.mjs",
+  "scripts": {
+    "start": "node worker.mjs",
+    "dry": "node worker.mjs --dry"
+  }
+}

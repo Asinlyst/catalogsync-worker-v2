@@ -1,0 +1,11 @@
+{
+  "workerName": "wv2-us01",
+  "workerSecret": "",
+  "edgeBase": "https://api.catalogsync.xyz",
+  "batchSize": 3,
+  "fetchDelayMs": 5000,
+  "pollMs": 30000,
+  "maxAttempts": 3,
+  "versionCheckEveryMs": 600000,
+  "dryRun": false
+}
