@@ -24,11 +24,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AMAZON_HOST, ASIN_RE, ISBN10_RE, parseProductPage, extractCanonicalAsin, NOT_FOUND_RE } from './lib/parser.js';
 import { validateProduct, validateIdentity, isPriceAnomaly, isHalalBlocked } from './lib/validator.js';
 import {
-  loadLocalState, saveLocalState, isAlreadyFetched, markFetched, enqueuePending, flushPending,
+  loadLocalState, saveLocalState, isAlreadyFetched, markFetched, enqueuePending, flushPending, flushPendingBatch,
   nextCaptchaCooldownMs, nextIdlePollMs, productFingerprint, pickStaleAsins, DEAD_CACHE_TTL_MS,
 } from './lib/state.js';
 import {
-  DEFAULT_EDGE_BASE, compactPayload, claimJobs, completeJob, postProduct, fetchVersionInfo,
+  DEFAULT_EDGE_BASE, compactPayload, claimJobs, completeJob, postProduct, postProductBatch, fetchVersionInfo,
   reportHeartbeat, fetchDeadAsins, reportDeadAsins, fetchWorkerV2Candidates, fetchRenderV2Candidates, fetchWorkerV2Controls,
   registerWorker,
 } from './lib/auth.js';
@@ -71,6 +71,8 @@ export function loadConfig(paths) {
     readToken: String(process.env.RV2_READ_TOKEN || file.readToken || '').trim(),
     edgeBase: String(process.env.EDGE_BASE || file.edgeBase || DEFAULT_EDGE_BASE).trim(),
     batchSize: Math.max(1, Math.min(20, Number(file.batchSize) || 5)),
+    batchUploadSize: Math.max(1, Math.min(200, Number(process.env.BATCH_UPLOAD_SIZE || file.batchUploadSize) || 100)),
+    batchFlushMs: Math.max(60_000, Number(process.env.BATCH_FLUSH_MS || file.batchFlushMs) || 600_000),
     fetchDelayMs: Math.max(0, Number(file.fetchDelayMs ?? 5000)),
     pollMs: Math.max(5_000, Number(file.pollMs) || 30_000),
     maxAttempts: Math.max(1, Number(file.maxAttempts) || 3),
@@ -291,22 +293,30 @@ export async function runCycle(ctx) {
   let jobs = claimed.ok ? claimed.jobs : [];
   if (!claimed.ok) log(`CLAIM_FAIL status=${claimed.status}`);
 
-  // P2 fallback: when P1 is empty, pull US candidates (price >= $3) via worker_v2 HMAC (no master readToken needed).
+  // P2 fallback: when P1 is empty, prefetch up to 200 US candidates (price >= $3) via worker_v2 HMAC and drain locally.
   if (jobs.length === 0 && !ctx.dryRun && ctx.cfg.enableP2 !== false) {
-    let rawP2 = [];
-    if (ctx.fetchWorkerV2Candidates) {
-      rawP2 = await ctx.fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 40).catch(() => []);
-    } else if (ctx.cfg.readToken && ctx.fetchRenderV2Candidates) {
-      rawP2 = await ctx.fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
-    } else if (ctx.cfg.workerSecret) {
-      rawP2 = await fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 40).catch(() => []);
-    } else if (ctx.cfg.readToken) {
-      rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
+    if (Array.isArray(ctx.p2Cache) && ctx.p2Cache.length > 0) {
+      const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state));
+      jobs = fresh.slice(0, cfg.batchSize);
+      ctx.p2Cache = fresh.slice(cfg.batchSize);
+      if (jobs.length > 0) laneUsed = 'p2_render_v2';
     }
-    jobs = rawP2
-      .filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state))
-      .slice(0, cfg.batchSize);
-    if (jobs.length > 0) laneUsed = 'p2_render_v2';
+    if (jobs.length === 0) {
+      let rawP2 = [];
+      if (ctx.fetchWorkerV2Candidates) {
+        rawP2 = await ctx.fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 200).catch(() => []);
+      } else if (ctx.cfg.readToken && ctx.fetchRenderV2Candidates) {
+        rawP2 = await ctx.fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
+      } else if (ctx.cfg.workerSecret) {
+        rawP2 = await fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 200).catch(() => []);
+      } else if (ctx.cfg.readToken) {
+        rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
+      }
+      const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state));
+      jobs = fresh.slice(0, cfg.batchSize);
+      if (Array.isArray(ctx.p2Cache)) ctx.p2Cache = fresh.slice(cfg.batchSize);
+      if (jobs.length > 0) laneUsed = 'p2_render_v2';
+    }
   }
 
   // P3 fallback: when P1 & P2 are empty, re-scan ASINs older than 6 months (180d) with unchanged delta skip.
@@ -325,6 +335,7 @@ export async function runCycle(ctx) {
   ctx.claimedThisRun = new Set();
   const processed = [];
   const deadToReport = [];
+  const completedP1Keys = [];
   for (const job of jobs) {
     const asin = String(job.asin || '').toUpperCase();
     const isP1 = !job.lane || job.lane === 'p1_urgent' || job.lane === 'detail';
@@ -343,6 +354,10 @@ export async function runCycle(ctx) {
       let ingestStatus = 200;
       if (ctx.dryRun) {
         log(`DRY_OK asin=${asin} fields=${Object.keys(out.parsed).length} images=${out.parsed.images?.length || 0}`);
+      } else if (ctx.batchMode) {
+        // Crash-safe local spool: flushes in 1 gzipped batch POST when threshold or timer hits (zero data loss).
+        enqueuePending(paths.pending, { ...out.ingestBody, sourceChannel: 'worker_v2' }, 0);
+        log(`BUFFERED lane=${laneUsed} asin=${asin} fields=${Object.keys(out.parsed).length} images=${out.parsed.images?.length || 0}`);
       } else {
         try {
           const r = await ctx.postProduct(cfg.edgeBase, out.ingestBody, workerId, cfg.workerSecret);
@@ -359,19 +374,17 @@ export async function runCycle(ctx) {
         markFetched(asin, state, 'ok', job.attempts, nextHash);
         state.collectedCount = Number(state.collectedCount || 0) + 1;
         state.captchaStreak = 0;
-        if (!ctx.dryRun && isP1) {
-          await ctx.completeJob(cfg.edgeBase, { asin, market: MARKET, keys: [job.key || `${MARKET}:${asin}`] }, workerId, cfg.workerSecret).catch(() => {});
+        if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
+        if (!ctx.batchMode) {
+          log(`OK lane=${laneUsed} asin=${asin} fields=${Object.keys(out.parsed).length} images=${out.parsed.images?.length || 0} status=${out.parsed.stockStatus || '-'} price=${out.parsed.price || 0}`);
         }
-        log(`OK lane=${laneUsed} asin=${asin} fields=${Object.keys(out.parsed).length} images=${out.parsed.images?.length || 0} status=${out.parsed.stockStatus || '-'} price=${out.parsed.price || 0}`);
       } else {
         log(`INGEST_FAIL lane=${laneUsed} asin=${asin} status=${ingestStatus}`);
       }
       continue;
     }
     if (out.status === 'skipped') {
-      if (!ctx.dryRun && isP1) {
-        await ctx.completeJob(cfg.edgeBase, { asin, market: MARKET, keys: [job.key || `${MARKET}:${asin}`] }, workerId, cfg.workerSecret).catch(() => {});
-      }
+      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
       continue;
     }
     if (out.status === 'captcha') {
@@ -388,13 +401,14 @@ export async function runCycle(ctx) {
         deadToReport.push(`${MARKET}:${asin}`);
       }
       if (job.attempts >= (Number(cfg.maxAttempts) || 3)) markFetched(asin, state, `failed:${out.reason}`, job.attempts);
-      if (!ctx.dryRun && isP1) {
-        await ctx.completeJob(cfg.edgeBase, { asin, market: MARKET, keys: [job.key || `${MARKET}:${asin}`] }, workerId, cfg.workerSecret).catch(() => {});
-      }
+      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
       log(`FAIL_FINAL lane=${laneUsed} asin=${asin} reason=${out.reason}`);
       continue;
     }
     log(`RETRY lane=${laneUsed} asin=${asin} reason=${out.reason} attempts=${job.attempts}`);
+  }
+  if (completedP1Keys.length > 0 && !ctx.dryRun) {
+    await ctx.completeJob(cfg.edgeBase, { keys: [...new Set(completedP1Keys)] }, workerId, cfg.workerSecret).catch(() => {});
   }
   if (deadToReport.length > 0 && !ctx.dryRun) {
     const repFn = ctx.reportDeadAsins || reportDeadAsins;
@@ -500,8 +514,11 @@ async function main() {
   if (!state.runId) state.runId = crypto.randomUUID();
   const ctx = {
     cfg, workerId, paths, state, dryRun: false, log,
+    batchMode: true,
+    p2Cache: [],
+    lastBatchFlushAt: Date.now(),
     netState: state.net || (state.net = { cookies: {}, uaIndex: 0 }),
-    fetchAmazon, claimJobs, completeJob, postProduct, reportHeartbeat,
+    fetchAmazon, claimJobs, completeJob, postProduct, postProductBatch, reportHeartbeat,
   };
   let running = true;
   const stop = () => { running = false; };
@@ -565,10 +582,16 @@ async function main() {
       }
       try {
         const res = await runCycle(ctx);
-        await flushPending(paths.pending, (bodyStr, wid) => {
-          const r = postProduct(cfg.edgeBase, JSON.parse(bodyStr), wid || workerId, cfg.workerSecret);
-          return r;
-        }).catch(() => {});
+        const timerDue = Date.now() - Number(ctx.lastBatchFlushAt || 0) >= cfg.batchFlushMs;
+        const fr = await flushPendingBatch(
+          paths.pending,
+          (items, wid) => postProductBatch(cfg.edgeBase, items, wid || workerId, cfg.workerSecret),
+          { minBatch: cfg.batchUploadSize, maxBatch: 200, force: timerDue || cli.once }
+        ).catch(() => ({ sent: 0, skipped: true }));
+        if (!fr.skipped && fr.sent > 0) {
+          ctx.lastBatchFlushAt = Date.now();
+          log(`BATCH_SENT count=${fr.sent} remaining=${fr.remaining || 0}`);
+        }
         if (res.claimed === 0) await sleep(nextIdlePollMs(state.idleStreak, cfg.pollMs));
         else await sleep(Math.min(cfg.fetchDelayMs, 60_000));
       } catch (err) {
@@ -591,6 +614,11 @@ async function main() {
       if (cli.once) break;
     }
   } finally {
+    await flushPendingBatch(
+      paths.pending,
+      (items, wid) => postProductBatch(cfg.edgeBase, items, wid || workerId, cfg.workerSecret),
+      { minBatch: 1, maxBatch: 200, force: true }
+    ).catch(() => {});
     if (healthSrv) healthSrv.close();
     saveLocalState(paths.state, state);
     releaseLock(paths.lock);
