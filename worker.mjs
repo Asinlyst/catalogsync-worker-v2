@@ -92,7 +92,9 @@ export function appendLog(paths, line) {
         fs.renameSync(paths.log, `${paths.log}.1`);
       }
     } catch { /* rotation failure ignored */ }
-    fs.appendFileSync(paths.log, `${new Date().toISOString()} ${line}\n`, 'utf8');
+    const formatted = `${new Date().toISOString()} ${line}`;
+    fs.appendFileSync(paths.log, `${formatted}\n`, 'utf8');
+    if (process.env.RENDER) console.log(formatted);
   } catch { /* never stop collection on log failure */ }
 }
 
