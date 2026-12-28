@@ -70,9 +70,9 @@ export function loadConfig(paths) {
     workerSecret: String(process.env.WORKER_SECRET || file.workerSecret || '').trim(),
     readToken: String(process.env.RV2_READ_TOKEN || file.readToken || '').trim(),
     edgeBase: String(process.env.EDGE_BASE || file.edgeBase || DEFAULT_EDGE_BASE).trim(),
-    batchSize: Math.max(1, Math.min(20, Number(file.batchSize) || 5)),
-    batchUploadSize: Math.max(1, Math.min(200, Number(process.env.BATCH_UPLOAD_SIZE || file.batchUploadSize) || 100)),
-    batchFlushMs: Math.max(60_000, Number(process.env.BATCH_FLUSH_MS || file.batchFlushMs) || 600_000),
+    batchSize: Math.max(1, Math.min(20, Number(file.batchSize) || (process.env.RENDER ? 3 : 5))),
+    batchUploadSize: Math.max(1, Math.min(200, Number(process.env.BATCH_UPLOAD_SIZE || file.batchUploadSize) || (process.env.RENDER ? 20 : 100))),
+    batchFlushMs: Math.max(60_000, Number(process.env.BATCH_FLUSH_MS || file.batchFlushMs) || (process.env.RENDER ? 180_000 : 600_000)),
     fetchDelayMs: Math.max(0, Number(file.fetchDelayMs ?? 5000)),
     pollMs: Math.max(5_000, Number(file.pollMs) || 30_000),
     maxAttempts: Math.max(1, Number(file.maxAttempts) || 3),
@@ -262,13 +262,18 @@ export function isInRollout(workerId, rolloutPct = 100) {
 export function startHealthServer(port, state, workerId) {
   const p = Number(port) || 0;
   if (!(p > 0)) return null;
+  const startedAt = Date.now();
   const srv = http.createServer((req, res) => {
     if ((req.url || '/').split('?')[0] === '/health') {
+      const mem = process.memoryUsage();
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
         ok: true,
         workerId,
         version: WORKER_VERSION,
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        rssMb: Math.round(mem.rss / 1_048_576),
+        heapMb: Math.round(mem.heapUsed / 1_048_576),
         collected: Number(state.collectedCount) || 0,
         captchas: Number(state.captchaCount) || 0,
         idleStreak: Number(state.idleStreak) || 0,
@@ -339,6 +344,8 @@ export async function runCycle(ctx) {
   const deadToReport = [];
   const completedP1Keys = [];
   for (const job of jobs) {
+    // Yield between jobs so /health stays responsive (<50ms) on 512MB single-core containers.
+    await new Promise((r) => setImmediate(r));
     const asin = String(job.asin || '').toUpperCase();
     const isP1 = !job.lane || job.lane === 'p1_urgent' || job.lane === 'detail';
     const out = await processJob(job, ctx);
@@ -399,12 +406,17 @@ export async function runCycle(ctx) {
       break;
     }
     if (out.status === 'failed_final') {
-      if (out.reason === 'not_found' && (Number(job.attempts) || 1) >= 2) {
-        deadToReport.push(`${MARKET}:${asin}`);
+      const reasonStr = String(out.reason || '');
+      if (reasonStr.includes('halal_blocked')) {
+        markFetched(asin, state, 'blocked:halal_blocked', job.attempts);
+      } else {
+        if (reasonStr === 'not_found' && (Number(job.attempts) || 1) >= 2) {
+          deadToReport.push(`${MARKET}:${asin}`);
+        }
+        if (job.attempts >= (Number(cfg.maxAttempts) || 3)) markFetched(asin, state, `failed:${reasonStr}`, job.attempts);
       }
-      if (job.attempts >= (Number(cfg.maxAttempts) || 3)) markFetched(asin, state, `failed:${out.reason}`, job.attempts);
       if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
-      log(`FAIL_FINAL lane=${laneUsed} asin=${asin} reason=${out.reason}`);
+      log(`FAIL_FINAL lane=${laneUsed} asin=${asin} reason=${reasonStr}`);
       continue;
     }
     log(`RETRY lane=${laneUsed} asin=${asin} reason=${out.reason} attempts=${job.attempts}`);
