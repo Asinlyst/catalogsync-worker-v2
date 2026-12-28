@@ -572,7 +572,7 @@ async function main() {
             log(`UPDATE_DEFERRED version=${v.remote.version} rolloutPct=${pct}`);
           } else {
             log(`UPDATE_AVAILABLE local=${v.localSha} remote=${v.remote.sha256} version=${v.remote.version}`);
-            if (process.env.AUTO_UPDATE !== '0') {
+            if (process.env.AUTO_UPDATE !== '0' && !process.env.RENDER) {
               const up = await applyAutoUpdate(v.remote);
               if (up.updated) {
                 log(`AUTO_UPDATED version=${up.version} sha256=${up.sha256}`);
