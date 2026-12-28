@@ -5,7 +5,7 @@ COPY package.json worker.mjs ./
 COPY lib ./lib
 
 ENV NODE_ENV=production \
-    AUTO_UPDATE=1 \
+    AUTO_UPDATE=0 \
     EDGE_BASE=https://api.catalogsync.xyz \
     DATA_DIR=/data \
     PORT=10000
