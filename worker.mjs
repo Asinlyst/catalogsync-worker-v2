@@ -36,7 +36,9 @@ import { fetchAmazon, productUrl } from './lib/network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.0.0';
+export const WORKER_VERSION = '1.1.0';
+/** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
+const EMPTY_PAGES_MAX = 3;
 
 export function defaultDataDir() {
   if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
@@ -125,6 +127,8 @@ export function localSha256() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const pageGapMs = (cfg, pages) => Math.min(60_000, Math.max(0, Number(cfg.fetchDelayMs) || 0) / Math.max(1, pages));
 
 /** Build the compact /worker-ingest product body for a validated parse (full static detail, sourceRank: 4). */
 export function buildIngestBody(parsed, workerId) {
@@ -303,7 +307,7 @@ export async function runCycle(ctx) {
   // P2 fallback: when P1 is empty, prefetch up to 200 US candidates (price >= $3) via worker_v2 HMAC and drain locally.
   if (jobs.length === 0 && !ctx.dryRun && ctx.cfg.enableP2 !== false) {
     if (Array.isArray(ctx.p2Cache) && ctx.p2Cache.length > 0) {
-      const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state));
+      const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
       jobs = fresh.slice(0, cfg.batchSize);
       ctx.p2Cache = fresh.slice(cfg.batchSize);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
@@ -319,7 +323,7 @@ export async function runCycle(ctx) {
       } else if (ctx.cfg.readToken) {
         rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
       }
-      const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state));
+      const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
       jobs = fresh.slice(0, cfg.batchSize);
       if (Array.isArray(ctx.p2Cache)) ctx.p2Cache = fresh.slice(cfg.batchSize);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
@@ -348,7 +352,13 @@ export async function runCycle(ctx) {
     await new Promise((r) => setImmediate(r));
     const asin = String(job.asin || '').toUpperCase();
     const isP1 = !job.lane || job.lane === 'p1_urgent' || job.lane === 'detail';
-    const out = await processJob(job, ctx);
+    // The wait is spread over the pages, instead of three at once and then a pause.
+    if (processed.length > 0 && processed.at(-1).status !== 'skipped') await (ctx.sleep || sleep)(pageGapMs(cfg, jobs.length));
+    let out = await processJob(job, ctx);
+    if (out.reason === 'no_product_title') {
+      state.emptyStreak = Number(state.emptyStreak || 0) + 1;
+      if (state.emptyStreak >= (state.captchaStreak ? 2 : EMPTY_PAGES_MAX)) out = { status: 'captcha', reason: 'no_product' };
+    } else if (out.parsed || out.reason === 'not_found') state.emptyStreak = 0;
     processed.push({ asin, status: out.status, reason: out.reason || '' });
     if (out.status === 'ok') {
       const nextHash = productFingerprint(out.parsed);
@@ -402,7 +412,8 @@ export async function runCycle(ctx) {
       const cooldownMs = nextCaptchaCooldownMs(state.captchaStreak);
       state.backoffUntil = Date.now() + cooldownMs;
       state.lastError = `captcha:${asin}`;
-      log(`CAPTCHA lane=${laneUsed} asin=${asin} streak=${state.captchaStreak} backoffMs=${cooldownMs}`);
+      state.emptyStreak = 0;
+      log(`CAPTCHA lane=${laneUsed} asin=${asin} reason=${out.reason || ''} streak=${state.captchaStreak} backoffMs=${cooldownMs}`);
       break;
     }
     if (out.status === 'failed_final') {
@@ -554,9 +565,7 @@ async function main() {
         const ctrl = await fetchWorkerV2Controls(cfg.edgeBase, workerId, cfg.workerSecret).catch(() => null);
         if (ctrl) {
           if (ctrl.disabled) { log('ADMIN_DISABLED'); break; }
-          if (ctrl.pauseUntil && Date.parse(ctrl.pauseUntil) > Date.now()) {
-            state.backoffUntil = Math.max(Number(state.backoffUntil || 0), Date.parse(ctrl.pauseUntil));
-          }
+          state.pausedUntil = Date.parse(ctrl.pauseUntil || '') || 0; // apart from a block, so that Resume works at once
           if (Number(ctrl.batchSize) > 0) cfg.batchSize = Math.max(1, Math.min(8, Number(ctrl.batchSize)));
           if (Number(ctrl.throttleMs) >= 2000) cfg.fetchDelayMs = Number(ctrl.throttleMs);
           if (typeof ctrl.enableP2 === 'boolean') cfg.enableP2 = ctrl.enableP2;
@@ -589,14 +598,16 @@ async function main() {
           }
         }
       }
-      if (Number(state.backoffUntil || 0) > Date.now()) {
-        log(`BACKOFF until=${new Date(state.backoffUntil).toISOString()}`);
-        await sleep(Math.min(cfg.pollMs, state.backoffUntil - Date.now()));
+      const waitUntil = Math.max(Number(state.backoffUntil || 0), Number(state.pausedUntil || 0));
+      if (waitUntil > Date.now()) {
+        log(`BACKOFF until=${new Date(waitUntil).toISOString()}`);
+        await sleep(Math.min(cfg.pollMs, waitUntil - Date.now()));
         continue;
       }
       try {
         const res = await runCycle(ctx);
-        const timerDue = Date.now() - Number(ctx.lastBatchFlushAt || 0) >= cfg.batchFlushMs;
+        const rests = Number(state.backoffUntil || 0) > Date.now(); // a rest can take hours: send what is ready first
+        const timerDue = rests || Date.now() - Number(ctx.lastBatchFlushAt || 0) >= cfg.batchFlushMs;
         const fr = await flushPendingBatch(
           paths.pending,
           (items, wid) => postProductBatch(cfg.edgeBase, items, wid || workerId, cfg.workerSecret),
@@ -607,17 +618,19 @@ async function main() {
           log(`BATCH_SENT count=${fr.sent} remaining=${fr.remaining || 0}`);
         }
         if (res.claimed === 0) await sleep(nextIdlePollMs(state.idleStreak, cfg.pollMs));
-        else await sleep(Math.min(cfg.fetchDelayMs, 60_000));
+        else await sleep(pageGapMs(cfg, res.claimed));
       } catch (err) {
         state.lastError = String(err?.message || err).slice(0, 160);
         log(`CYCLE_ERR ${state.lastError}`);
         await sleep(cfg.pollMs);
       }
       const now = Date.now();
-      if (now - Number(state.lastHeartbeatAt || 0) >= 300_000) {
+      const rests = Number(state.backoffUntil || 0) > now;
+      if (rests || now - Number(state.lastHeartbeatAt || 0) >= 300_000) {
         state.lastHeartbeatAt = now;
         await reportHeartbeat(cfg.edgeBase, {
-          status: 'running',
+          status: rests ? 'resting' : 'running',
+          ...(rests ? { restUntil: new Date(state.backoffUntil).toISOString() } : {}),
           runId: state.runId,
           collected: Number(state.collectedCount) || 0,
           captchas: Number(state.captchaCount) || 0,
