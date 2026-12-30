@@ -36,7 +36,7 @@ import { fetchAmazon, productUrl } from './lib/network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.2.0';
+export const WORKER_VERSION = '1.3.0';
 /** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
 const EMPTY_PAGES_MAX = 3;
 const ASK_EVERY_MS = 120_000;
@@ -131,6 +131,51 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const pageGapMs = (cfg, pages) => Math.min(60_000, Math.max(0, Number(cfg.fetchDelayMs) || 0) / Math.max(1, pages));
 
+/** At the fastest speeds the next page is asked for before the last one is here: a page takes about 2.6 s to come, and waiting for it was most of the time. */
+const PAGES_AT_ONCE = 3;
+const PAGES_A_ROUND = 12;
+/** The time between the starts of two pages; 0 means one after another. After a block it goes one by one until a product comes again. */
+export function pageEveryMs(cfg, state = {}) {
+  const ms = Number(cfg.fetchDelayMs) || 0;
+  return ms >= 1000 && ms < 2500 && !state.captchaStreak && !state.emptyStreak ? ms : 0;
+}
+
+/** Answers each job in its turn, with never more than PAGES_AT_ONCE on the way. */
+export async function* sideBySide(jobs, ctx, every) {
+  const nap = ctx.sleep || sleep;
+  const onTheWay = [];
+  let next = 0;
+  while (next < jobs.length || onTheWay.length > 0) {
+    while (next < jobs.length && onTheWay.length < PAGES_AT_ONCE && !ctx.stopping) {
+      const due = Number(ctx.lastPageAt || 0) + every - Date.now();
+      if (due > 0) {
+        const first = await Promise.race([nap(due), ...onTheWay.slice(0, 1).map((w) => w.out.then(() => 'here'))]);
+        if (first === 'here') break;
+      }
+      ctx.lastPageAt = Date.now();
+      const job = jobs[next];
+      next += 1;
+      onTheWay.push({ job, out: processJob(job, ctx).catch((err) => ({ status: 'retry', reason: String(err?.message || err).slice(0, 80) })) });
+    }
+    const w = onTheWay.shift();
+    if (!w) return; // told to stop
+    const out = await w.out;
+    if (out.status === 'skipped' && onTheWay.length === 0) ctx.lastPageAt = 0; // no page was asked for
+    yield [w.job, out];
+  }
+}
+
+async function* oneByOne(jobs, ctx) {
+  let waits = false;
+  for (const job of jobs) {
+    // The wait is spread over the pages, instead of three at once and then a pause.
+    if (waits) await (ctx.sleep || sleep)(pageGapMs(ctx.cfg, jobs.length));
+    const out = await processJob(job, ctx);
+    waits = out.status !== 'skipped';
+    yield [job, out];
+  }
+}
+
 /** Build the compact /worker-ingest product body for a validated parse (full static detail, sourceRank: 4). */
 export function buildIngestBody(parsed, workerId) {
   return compactPayload({
@@ -197,6 +242,13 @@ export async function processJob(job, ctx) {
   return { status: 'ok', parsed, ingestBody: buildIngestBody(parsed, ctx.workerId) };
 }
 
+/** Only forward: a worker newer than the published file stays as it is. */
+export function isNewer(remote, local = WORKER_VERSION) {
+  const [a, b] = [remote, local].map((v) => String(v || '').split('.').map((n) => Number(n) || 0));
+  for (let i = 0; i < 3; i += 1) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  return false;
+}
+
 /** Check /worker-v2/version with ETag/304 caching; returns { updateAvailable, remote }. Never throws. */
 export async function checkVersion(ctx) {
   try {
@@ -205,7 +257,7 @@ export async function checkVersion(ctx) {
     if (!remote || remote.notModified) return { updateAvailable: false, remote: null };
     if (remote.etag && ctx.state) ctx.state.lastVersionEtag = remote.etag;
     const localSha = localSha256();
-    const updateAvailable = Boolean(remote.sha256 && remote.sha256.toLowerCase() !== localSha.toLowerCase());
+    const updateAvailable = Boolean(isNewer(remote.version) && remote.sha256 && remote.sha256.toLowerCase() !== localSha.toLowerCase());
     return { updateAvailable, remote, localSha };
   } catch {
     return { updateAvailable: false, remote: null };
@@ -301,6 +353,8 @@ export async function runCycle(ctx) {
   const { cfg, workerId, paths, state, log } = ctx;
   if (!ctx.dryRun) await refreshDeadAsinCache(ctx);
   let laneUsed = 'p1_urgent';
+  const every = pageEveryMs(cfg, state);
+  const take = every > 0 ? Math.max(PAGES_A_ROUND, cfg.batchSize) : cfg.batchSize;
   // With work in hand it asks for people's requests every two minutes, not before every few pages: the free Edge has
   // 100,000 requests a day for all workers together. When requests did come, it asks again at once.
   const ask = !(ctx.p2Cache?.length > 0) || Date.now() - Number(ctx.lastAskedAt || 0) >= ASK_EVERY_MS;
@@ -313,8 +367,8 @@ export async function runCycle(ctx) {
   if (jobs.length === 0 && !ctx.dryRun && ctx.cfg.enableP2 !== false) {
     if (Array.isArray(ctx.p2Cache) && ctx.p2Cache.length > 0) {
       const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
-      jobs = fresh.slice(0, cfg.batchSize);
-      ctx.p2Cache = fresh.slice(cfg.batchSize);
+      jobs = fresh.slice(0, take);
+      ctx.p2Cache = fresh.slice(take);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
     }
     if (jobs.length === 0) {
@@ -329,15 +383,15 @@ export async function runCycle(ctx) {
         rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
       }
       const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
-      jobs = fresh.slice(0, cfg.batchSize);
-      if (Array.isArray(ctx.p2Cache)) ctx.p2Cache = fresh.slice(cfg.batchSize);
+      jobs = fresh.slice(0, take);
+      if (Array.isArray(ctx.p2Cache)) ctx.p2Cache = fresh.slice(take);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
     }
   }
 
   // P3 fallback: when P1 & P2 are empty, re-scan ASINs older than 6 months (180d) with unchanged delta skip.
   if (jobs.length === 0 && !ctx.dryRun && ctx.cfg.enableP3 !== false) {
-    jobs = pickStaleAsins(state, cfg.batchSize).filter((j) => !ctx.deadSet?.has(j.key));
+    jobs = pickStaleAsins(state, take).filter((j) => !ctx.deadSet?.has(j.key));
     if (jobs.length > 0) laneUsed = 'p3_stale_6m';
   }
 
@@ -352,14 +406,12 @@ export async function runCycle(ctx) {
   const processed = [];
   const deadToReport = [];
   const completedP1Keys = [];
-  for (const job of jobs) {
+  for await (const [job, read] of every > 0 ? sideBySide(jobs, ctx, every) : oneByOne(jobs, ctx)) {
     // Yield between jobs so /health stays responsive (<50ms) on 512MB single-core containers.
     await new Promise((r) => setImmediate(r));
     const asin = String(job.asin || '').toUpperCase();
     const isP1 = !job.lane || job.lane === 'p1_urgent' || job.lane === 'detail';
-    // The wait is spread over the pages, instead of three at once and then a pause.
-    if (processed.length > 0 && processed.at(-1).status !== 'skipped') await (ctx.sleep || sleep)(pageGapMs(cfg, jobs.length));
-    let out = await processJob(job, ctx);
+    let out = read;
     if (out.reason === 'no_product_title') {
       state.emptyStreak = Number(state.emptyStreak || 0) + 1;
       if (state.emptyStreak >= (state.captchaStreak ? 2 : EMPTY_PAGES_MAX)) out = { status: 'captcha', reason: 'no_product' };
@@ -446,7 +498,7 @@ export async function runCycle(ctx) {
     if (ctx.deadSet) for (const k of deadToReport) ctx.deadSet.add(k);
     log(`DEAD_REPORTED count=${deadToReport.length}`);
   }
-  return { claimed: jobs.length, lane: laneUsed, processed, deadReported: deadToReport.length };
+  return { claimed: jobs.length, every, lane: laneUsed, processed, deadReported: deadToReport.length };
 }
 
 function parseCliArgs(argv) {
@@ -551,7 +603,7 @@ async function main() {
     fetchAmazon, claimJobs, completeJob, postProduct, postProductBatch, reportHeartbeat,
   };
   let running = true;
-  const stop = () => { running = false; };
+  const stop = () => { running = false; ctx.stopping = true; };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   log(`BOOT workerId=${workerId} edge=${cfg.edgeBase} version=${WORKER_VERSION} dryRun=${dryRun}`);
@@ -572,7 +624,7 @@ async function main() {
           if (ctrl.disabled) { log('ADMIN_DISABLED'); break; }
           state.pausedUntil = Date.parse(ctrl.pauseUntil || '') || 0; // apart from a block, so that Resume works at once
           if (Number(ctrl.batchSize) > 0) cfg.batchSize = Math.max(1, Math.min(8, Number(ctrl.batchSize)));
-          if (Number(ctrl.throttleMs) >= 2000) cfg.fetchDelayMs = Number(ctrl.throttleMs);
+          if (Number(ctrl.throttleMs) >= 1000) cfg.fetchDelayMs = Number(ctrl.throttleMs);
           if (typeof ctrl.enableP2 === 'boolean') cfg.enableP2 = ctrl.enableP2;
           if (typeof ctrl.enableP3 === 'boolean') cfg.enableP3 = ctrl.enableP3;
         }
@@ -623,7 +675,7 @@ async function main() {
           log(`BATCH_SENT count=${fr.sent} remaining=${fr.remaining || 0}`);
         }
         if (res.claimed === 0) await sleep(nextIdlePollMs(state.idleStreak, cfg.pollMs));
-        else await sleep(pageGapMs(cfg, res.claimed));
+        else if (!res.every) await sleep(pageGapMs(cfg, res.claimed)); // side by side, the next round keeps the time itself
       } catch (err) {
         state.lastError = String(err?.message || err).slice(0, 160);
         log(`CYCLE_ERR ${state.lastError}`);
