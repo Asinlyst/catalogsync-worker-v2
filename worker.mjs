@@ -36,9 +36,10 @@ import { fetchAmazon, productUrl } from './lib/network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.1.0';
+export const WORKER_VERSION = '1.2.0';
 /** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
 const EMPTY_PAGES_MAX = 3;
+const ASK_EVERY_MS = 120_000;
 
 export function defaultDataDir() {
   if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
@@ -73,8 +74,8 @@ export function loadConfig(paths) {
     readToken: String(process.env.RV2_READ_TOKEN || file.readToken || '').trim(),
     edgeBase: String(process.env.EDGE_BASE || file.edgeBase || DEFAULT_EDGE_BASE).trim(),
     batchSize: Math.max(1, Math.min(20, Number(file.batchSize) || (process.env.RENDER ? 3 : 5))),
-    batchUploadSize: Math.max(1, Math.min(200, Number(process.env.BATCH_UPLOAD_SIZE || file.batchUploadSize) || (process.env.RENDER ? 20 : 100))),
-    batchFlushMs: Math.max(60_000, Number(process.env.BATCH_FLUSH_MS || file.batchFlushMs) || (process.env.RENDER ? 180_000 : 600_000)),
+    batchUploadSize: Math.max(1, Math.min(200, Number(process.env.BATCH_UPLOAD_SIZE || file.batchUploadSize) || (process.env.RENDER ? 40 : 100))), // every upload is one storage write
+    batchFlushMs: Math.max(60_000, Number(process.env.BATCH_FLUSH_MS || file.batchFlushMs) || (process.env.RENDER ? 300_000 : 600_000)),
     fetchDelayMs: Math.max(0, Number(file.fetchDelayMs ?? 5000)),
     pollMs: Math.max(5_000, Number(file.pollMs) || 30_000),
     maxAttempts: Math.max(1, Number(file.maxAttempts) || 3),
@@ -300,7 +301,11 @@ export async function runCycle(ctx) {
   const { cfg, workerId, paths, state, log } = ctx;
   if (!ctx.dryRun) await refreshDeadAsinCache(ctx);
   let laneUsed = 'p1_urgent';
-  const claimed = await ctx.claimJobs(cfg.edgeBase, workerId, cfg.workerSecret, cfg.batchSize);
+  // With work in hand it asks for people's requests every two minutes, not before every few pages: the free Edge has
+  // 100,000 requests a day for all workers together. When requests did come, it asks again at once.
+  const ask = !(ctx.p2Cache?.length > 0) || Date.now() - Number(ctx.lastAskedAt || 0) >= ASK_EVERY_MS;
+  const claimed = ask ? await ctx.claimJobs(cfg.edgeBase, workerId, cfg.workerSecret, cfg.batchSize) : { ok: true, jobs: [] };
+  if (ask) ctx.lastAskedAt = claimed.jobs?.length > 0 ? 0 : Date.now();
   let jobs = claimed.ok ? claimed.jobs : [];
   if (!claimed.ok) log(`CLAIM_FAIL status=${claimed.status}`);
 
@@ -560,7 +565,7 @@ async function main() {
   let lastCtrlCheck = 0;
   try {
     while (running) {
-      if (Date.now() - lastCtrlCheck >= 60_000) {
+      if (Date.now() - lastCtrlCheck >= ASK_EVERY_MS) {
         lastCtrlCheck = Date.now();
         const ctrl = await fetchWorkerV2Controls(cfg.edgeBase, workerId, cfg.workerSecret).catch(() => null);
         if (ctrl) {
