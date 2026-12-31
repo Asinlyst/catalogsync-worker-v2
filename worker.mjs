@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Worker V2 — US full-detail collector (independent of the PC worker and Render V2).
+// Worker V2 — full-detail collector of one country (independent of the PC worker and Render V2).
 //
 // Loop: lock -> version check -> claim us_detail -> local-skip -> fetch amazon.com/dp/<ASIN>
 //       -> identity re-verify -> parse full detail -> validate -> ingest (high trust)
 //       -> complete ok -> mark local state -> flush pending -> save state -> heartbeat.
 //
-// Hard pins: AMAZON_HOST = www.amazon.com, marketplace = US, workerId = wv2-<hostname>.
+// The country comes from the admin panel (marketPin): the US until it says otherwise. It opens that shop and no other.
 // Auth: WORKER_SECRET env (or worker.config.json workerSecret) -> X-Worker-Id/X-Timestamp/X-Signature.
 //
 // Usage:
@@ -30,16 +30,20 @@ import {
 import {
   DEFAULT_EDGE_BASE, compactPayload, claimJobs, completeJob, postProduct, postProductBatch, fetchVersionInfo,
   reportHeartbeat, fetchDeadAsins, reportDeadAsins, fetchWorkerV2Candidates, fetchRenderV2Candidates, fetchWorkerV2Controls,
-  registerWorker,
+  registerWorker, postLog,
 } from './lib/auth.js';
-import { fetchAmazon, productUrl } from './lib/network.js';
+import { fetchAmazon, marketFor, productUrl, useMarket, useZip, zipOfDay } from './lib/network.js';
+import { lastLines, lastSeenAt, offNote } from './lib/report.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.3.0';
+export const WORKER_VERSION = '1.5.0';
 /** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
 const EMPTY_PAGES_MAX = 3;
 const ASK_EVERY_MS = 120_000;
+const LOG_EVERY_MS = 10 * 60_000; // unasked, the log goes out no more often than this: each one is a storage write
+const ASLEEP_MS = 15 * 60_000; // longer than the longest quiet wait
+const TASK_NAME = 'CatalogSyncWorkerV2';
 
 export function defaultDataDir() {
   if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
@@ -195,10 +199,11 @@ export function buildIngestBody(parsed, workerId) {
  */
 export async function processJob(job, ctx) {
   const asin = String(job?.asin || '').trim().toUpperCase();
-  const market = String(job?.market || MARKET).toUpperCase();
+  const mine = marketFor(ctx.netState?.market);
+  const market = String(job?.market || mine).toUpperCase();
   const maxAttempts = Number(ctx.cfg.maxAttempts) || 3;
   const attempts = Number(job?.attempts) || 1;
-  if (market !== MARKET) return { status: 'failed_final', reason: 'market_not_us' };
+  if (market !== mine) return { status: 'failed_final', reason: mine === 'US' ? 'market_not_us' : 'other_market' };
   if (!ASIN_RE.test(asin) || ISBN10_RE.test(asin)) return { status: 'failed_final', reason: 'invalid_asin' };
   const key = `${market}:${asin}`;
   if (ctx.deadSet?.has(key)) return { status: 'skipped', reason: 'dead_asin' };
@@ -206,7 +211,7 @@ export async function processJob(job, ctx) {
   if (ctx.claimedThisRun?.has(asin)) return { status: 'skipped', reason: 'duplicate_in_batch' };
   ctx.claimedThisRun?.add(asin);
 
-  const url = productUrl(asin);
+  const url = productUrl(asin, mine);
   const res = await ctx.fetchAmazon(url, ctx.netState);
   if (res.blocked) {
     return { status: 'captcha', reason: res.status === 'captcha' ? 'captcha' : `http_${res.status}` };
@@ -227,7 +232,7 @@ export async function processJob(job, ctx) {
     return { status: 'failed_final', reason: idCheck.reason };
   }
   parsed.asin = asin;
-  parsed.marketplace = MARKET;
+  parsed.marketplace = mine;
   parsed.sourceUrl = url;
   parsed.fetchedAt = new Date().toISOString();
 
@@ -253,7 +258,7 @@ export function isNewer(remote, local = WORKER_VERSION) {
 export async function checkVersion(ctx) {
   try {
     const prevEtag = String(ctx.state?.lastVersionEtag || '');
-    const remote = await fetchVersionInfo(ctx.cfg.edgeBase, prevEtag);
+    const remote = await fetchVersionInfo(ctx.cfg.edgeBase, prevEtag, ctx.workerId);
     if (!remote || remote.notModified) return { updateAvailable: false, remote: null };
     if (remote.etag && ctx.state) ctx.state.lastVersionEtag = remote.etag;
     const localSha = localSha256();
@@ -284,7 +289,11 @@ export async function refreshDeadAsinCache(ctx) {
  */
 export async function applyAutoUpdate(remote, targetPath = fileURLToPath(import.meta.url), opts = {}) {
   const fetchFn = opts.fetchFn || fetch;
-  const runCheckFn = opts.runCheckFn || ((p) => execFileSync(process.execPath, ['--check', p], { stdio: 'pipe' }));
+  // The new file has to start and say it is well before it takes the place of this one.
+  const runCheckFn = opts.runCheckFn || ((p) => {
+    execFileSync(process.execPath, ['--check', p], { stdio: 'pipe' });
+    execFileSync(process.execPath, [p, '--selfcheck'], { stdio: 'pipe', timeout: 30_000 });
+  });
   const url = String(remote?.url || '').trim();
   const expectedSha = String(remote?.sha256 || '').trim().toLowerCase();
   if (!/^https:\/\//i.test(url)) return { updated: false, reason: 'invalid_url' };
@@ -358,7 +367,7 @@ export async function runCycle(ctx) {
   // With work in hand it asks for people's requests every two minutes, not before every few pages: the free Edge has
   // 100,000 requests a day for all workers together. When requests did come, it asks again at once.
   const ask = !(ctx.p2Cache?.length > 0) || Date.now() - Number(ctx.lastAskedAt || 0) >= ASK_EVERY_MS;
-  const claimed = ask ? await ctx.claimJobs(cfg.edgeBase, workerId, cfg.workerSecret, cfg.batchSize) : { ok: true, jobs: [] };
+  const claimed = ask ? await ctx.claimJobs(cfg.edgeBase, workerId, cfg.workerSecret, cfg.batchSize, marketFor(ctx.netState?.market)) : { ok: true, jobs: [] };
   if (ask) ctx.lastAskedAt = claimed.jobs?.length > 0 ? 0 : Date.now();
   let jobs = claimed.ok ? claimed.jobs : [];
   if (!claimed.ok) log(`CLAIM_FAIL status=${claimed.status}`);
@@ -378,7 +387,7 @@ export async function runCycle(ctx) {
       } else if (ctx.cfg.readToken && ctx.fetchRenderV2Candidates) {
         rawP2 = await ctx.fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
       } else if (ctx.cfg.workerSecret) {
-        rawP2 = await fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 200).catch(() => []);
+        rawP2 = await fetchWorkerV2Candidates(cfg.edgeBase, workerId, cfg.workerSecret, 200, marketFor(ctx.netState?.market)).catch(() => []);
       } else if (ctx.cfg.readToken) {
         rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
       }
@@ -450,7 +459,7 @@ export async function runCycle(ctx) {
         markFetched(asin, state, 'ok', job.attempts, nextHash);
         state.collectedCount = Number(state.collectedCount || 0) + 1;
         state.captchaStreak = 0;
-        if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
+        if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${marketFor(ctx.netState?.market)}:${asin}`);
         if (!ctx.batchMode) {
           log(`OK lane=${laneUsed} asin=${asin} fields=${Object.keys(out.parsed).length} images=${out.parsed.images?.length || 0} status=${out.parsed.stockStatus || '-'} price=${out.parsed.price || 0}`);
         }
@@ -460,7 +469,7 @@ export async function runCycle(ctx) {
       continue;
     }
     if (out.status === 'skipped') {
-      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
+      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${marketFor(ctx.netState?.market)}:${asin}`);
       continue;
     }
     if (out.status === 'captcha') {
@@ -479,11 +488,11 @@ export async function runCycle(ctx) {
         markFetched(asin, state, 'blocked:halal_blocked', job.attempts);
       } else {
         if (reasonStr === 'not_found' && (Number(job.attempts) || 1) >= 2) {
-          deadToReport.push(`${MARKET}:${asin}`);
+          deadToReport.push(`${marketFor(ctx.netState?.market)}:${asin}`);
         }
         if (job.attempts >= (Number(cfg.maxAttempts) || 3)) markFetched(asin, state, `failed:${reasonStr}`, job.attempts);
       }
-      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${MARKET}:${asin}`);
+      if (!ctx.dryRun && isP1) completedP1Keys.push(job.key || `${marketFor(ctx.netState?.market)}:${asin}`);
       log(`FAIL_FINAL lane=${laneUsed} asin=${asin} reason=${reasonStr}`);
       continue;
     }
@@ -502,10 +511,12 @@ export async function runCycle(ctx) {
 }
 
 function parseCliArgs(argv) {
-  const args = { dry: false, once: false, asins: [], asinsFile: '' };
+  const args = { dry: false, once: false, selfcheck: false, asins: [], asinsFile: '' };
   for (const a of argv) {
     if (a === '--dry') args.dry = true;
     else if (a === '--once') args.once = true;
+    else if (a === '--selfcheck') args.selfcheck = true;
+    else if (a === '--relaunch') args.relaunch = true;
     else if (a.startsWith('--asins=')) args.asins = a.slice(8).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
     else if (a.startsWith('--asins-file=')) args.asinsFile = a.slice(13);
   }
@@ -525,9 +536,59 @@ export function readAsinsFile(filePath) {
   }
 }
 
+const hidden = (args) => spawn(process.execPath, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+
+/** After an update: the service of this computer starts the new file. Without a service a helper does. */
+function startAgain() {
+  // systemd and launchd start it again by themselves; systemd only after an error code.
+  if (process.env.INVOCATION_ID || process.env.XPC_SERVICE_NAME?.startsWith('com.catalogsync')) { process.exitCode = 75; return; }
+  hidden([fileURLToPath(import.meta.url), '--relaunch']);
+}
+
+const lockIsHeld = (lockPath) => { try { const pid = Number(fs.readFileSync(lockPath, 'utf8').trim()); process.kill(pid, 0); return pid > 0; } catch { return false; } };
+
+/** Windows: through its scheduled task, so that no window opens and Windows goes on looking after it. */
+async function relaunch(paths) {
+  await sleep(4000);
+  if (process.platform === 'win32') {
+    try { execFileSync('schtasks', ['/Run', '/TN', TASK_NAME], { stdio: 'ignore', windowsHide: true }); } catch { /* no task: below */ }
+    for (let i = 0; i < 12 && !lockIsHeld(paths.lock); i += 1) await sleep(2000);
+  }
+  if (!lockIsHeld(paths.lock)) hidden([fileURLToPath(import.meta.url)]);
+}
+
+/** Versions before 1.4.0 start the new file in a window of its own. Seen in the log, it moves to the task and the window closes. */
+export function cameFromOldUpdate(logPath, platform = process.platform, nowMs = Date.now()) {
+  if (platform !== 'win32' || nowMs - lastSeenAt(logPath) > 120_000) return false;
+  const last = lastLines(logPath, '', 4);
+  return last.some((l) => l.includes(' AUTO_UPDATED ')) && !last.some((l) => l.includes(' MOVES_TO_TASK'));
+}
+
+/** Reads a small page with everything loaded, without the network and without touching any file. */
+export function selfCheck() {
+  const asin = 'B0TESTTEST';
+  const page = `<html><body><span id="productTitle">Stainless Water Bottle 32 oz</span><div id="corePriceDisplay_desktop_feature_div"><span class="a-price"><span class="a-offscreen">$24.99</span></span></div></body></html>`;
+  const p = parseProductPage(productUrl(asin), page);
+  return Boolean(p?.title && Number(p.price) === 24.99 && zipOfDay('wv2-x') && buildIngestBody(p, 'wv2-x').workerVersion === WORKER_VERSION);
+}
+
+/** Sends the last lines when the owner asks, after a start and after a block. */
+export async function sendLog(ctx, why, nowMs = Date.now()) {
+  if (why !== 'asked' && nowMs - Number(ctx.state.logSentAt || 0) < LOG_EVERY_MS) return false;
+  ctx.state.logSentAt = nowMs;
+  const send = ctx.postLog || postLog;
+  return send(ctx.cfg.edgeBase, { version: WORKER_VERSION, why, at: new Date(nowMs).toISOString(), lines: lastLines(ctx.paths.log, ctx.cfg.workerSecret) }, ctx.workerId, ctx.cfg.workerSecret);
+}
+
 async function main() {
   const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.selfcheck) {
+    if (selfCheck()) console.log(`ok ${WORKER_VERSION}`);
+    else { console.error('selfcheck failed'); process.exitCode = 1; }
+    return;
+  }
   const paths = workerPaths(defaultDataDir());
+  if (cli.relaunch) { await relaunch(paths); return; }
   const cfg = loadConfig(paths);
   const dryRun = cli.dry || cfg.dryRun;
   const log = (line) => appendLog(paths, line);
@@ -567,7 +628,7 @@ async function main() {
       process.exit(2);
     }
     const state = loadLocalState(paths.state);
-    const netState = { cookies: {}, uaIndex: 0 };
+    const netState = { cookies: {} };
     const ctx = {
       cfg, workerId, paths, state, netState, dryRun: true, log: () => {},
       fetchAmazon, claimJobs: async () => ({ ok: true, jobs: asins.map((a) => ({ asin: a, market: MARKET, attempts: 1 })) }),
@@ -586,6 +647,8 @@ async function main() {
     return;
   }
 
+  if (cameFromOldUpdate(paths.log)) { appendLog(paths, 'MOVES_TO_TASK'); hidden([fileURLToPath(import.meta.url), '--relaunch']); return; }
+
   const lock = acquireLock(paths.lock);
   if (!lock.ok) {
     console.error(`worker-v2 already running (pid=${lock.pid})`);
@@ -599,13 +662,36 @@ async function main() {
     batchMode: true,
     p2Cache: [],
     lastBatchFlushAt: Date.now(),
-    netState: state.net || (state.net = { cookies: {}, uaIndex: 0 }),
+    netState: state.net || (state.net = { cookies: {} }),
     fetchAmazon, claimJobs, completeJob, postProduct, postProductBatch, reportHeartbeat,
   };
+  /** A sign of life: whether it rests, which version it is, and where the shop delivers for it. */
+  const place = () => (ctx.netState.usLocationSet ? String(ctx.netState.zip || '') : '');
+  let toldPlace = '';
+  const tellAlive = async () => {
+    toldPlace = place();
+    const now = Date.now();
+    const rests = Number(state.backoffUntil || 0) > now;
+    state.lastHeartbeatAt = now;
+    await reportHeartbeat(cfg.edgeBase, {
+      status: rests ? 'resting' : 'running',
+      ...(rests ? { restUntil: new Date(state.backoffUntil).toISOString() } : {}),
+      runId: state.runId,
+      version: WORKER_VERSION,
+      computer: !process.env.RENDER,
+      delivery: { market: marketFor(ctx.netState.market), zip: toldPlace, asks: true, tried: Boolean(ctx.netState.usLocationSet || ctx.netState.glowBackoffUntil) },
+      collected: Number(state.collectedCount) || 0,
+      captchas: Number(state.captchaCount) || 0,
+      lastError: String(state.lastError || '').slice(0, 160),
+    }, workerId, cfg.workerSecret).catch(() => {});
+  };
+
   let running = true;
   const stop = () => { running = false; ctx.stopping = true; };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
+  const awayNote = offNote(lastSeenAt(paths.log));
+  if (awayNote) log(awayNote);
   log(`BOOT workerId=${workerId} edge=${cfg.edgeBase} version=${WORKER_VERSION} dryRun=${dryRun}`);
   const healthSrv = startHealthServer(process.env.PORT, state, workerId);
   // Stagger start across 50-100+ machines to avoid simultaneous spikes.
@@ -615,19 +701,41 @@ async function main() {
   }
   let lastVersionCheck = 0;
   let lastCtrlCheck = 0;
+  let lastTurn = Date.now();
+  let blockTold = Number(state.captchaCount) || 0;
+  let greeted = false;
+  let disabled = false;
+  // Until the admin panel answers: the country it had last, or the one it was started for.
+  useMarket(ctx.netState, state.market || process.env.WORKER_MARKET);
+  state.market = ctx.netState.market;
+  useZip(ctx.netState, zipOfDay(workerId, null, Date.now(), ctx.netState.market));
   try {
     while (running) {
+      if (Date.now() - lastTurn > ASLEEP_MS) log(`WAS_ASLEEP from=${new Date(lastTurn).toISOString()} minutes=${Math.round((Date.now() - lastTurn) / 60_000)}`);
+      lastTurn = Date.now();
       if (Date.now() - lastCtrlCheck >= ASK_EVERY_MS) {
         lastCtrlCheck = Date.now();
         const ctrl = await fetchWorkerV2Controls(cfg.edgeBase, workerId, cfg.workerSecret).catch(() => null);
         if (ctrl) {
-          if (ctrl.disabled) { log('ADMIN_DISABLED'); break; }
+          // It stays and asks again: a program that had ended could not be switched on from the admin panel.
+          if (ctrl.disabled !== disabled) { disabled = Boolean(ctrl.disabled); log(disabled ? 'ADMIN_DISABLED' : 'ADMIN_ENABLED'); }
           state.pausedUntil = Date.parse(ctrl.pauseUntil || '') || 0; // apart from a block, so that Resume works at once
           if (Number(ctrl.batchSize) > 0) cfg.batchSize = Math.max(1, Math.min(8, Number(ctrl.batchSize)));
           if (Number(ctrl.throttleMs) >= 1000) cfg.fetchDelayMs = Number(ctrl.throttleMs);
           if (typeof ctrl.enableP2 === 'boolean') cfg.enableP2 = ctrl.enableP2;
           if (typeof ctrl.enableP3 === 'boolean') cfg.enableP3 = ctrl.enableP3;
+          if (useMarket(ctx.netState, ctrl.marketPin)) {
+            // Pages read and jobs in hand belong to the old shop. A rest after a block stays: another country is no way around it.
+            log(`COUNTRY ${ctx.netState.market}`);
+            Object.assign(state, { market: ctx.netState.market, fetched: {}, emptyStreak: 0 });
+            ctx.p2Cache = [];
+            await tellAlive();
+          }
+          if (useZip(ctx.netState, zipOfDay(workerId, ctrl.zipPool, Date.now(), ctx.netState.market))) log(`ZIP ${ctx.netState.zip}`);
+          const asked = Number(ctrl.logWanted) || 0;
+          if (asked > Number(state.logFor || 0) && await sendLog(ctx, 'asked')) { state.logFor = asked; saveLocalState(paths.state, state); }
         }
+        if (!greeted) { greeted = true; await sendLog(ctx, 'start'); await tellAlive(); }
       }
       if (Date.now() - lastVersionCheck >= cfg.versionCheckEveryMs) {
         lastVersionCheck = Date.now();
@@ -641,19 +749,23 @@ async function main() {
             if (process.env.AUTO_UPDATE !== '0' && !process.env.RENDER) {
               const up = await applyAutoUpdate(v.remote);
               if (up.updated) {
-                log(`AUTO_UPDATED version=${up.version} sha256=${up.sha256}`);
+                log(`UPDATED_TO version=${up.version} sha256=${up.sha256}`);
                 saveLocalState(paths.state, state);
                 releaseLock(paths.lock);
                 if (healthSrv) healthSrv.close();
-                if (!process.env.RENDER) {
-                  spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: 'inherit' }).unref();
-                }
+                startAgain();
                 return;
               }
               log(`AUTO_UPDATE_SKIPPED reason=${up.reason}`);
+              state.lastVersionEtag = ''; // otherwise the Edge says "nothing new" and it never tries again
             }
           }
         }
+      }
+      if (disabled) {
+        if (cli.once) break;
+        await sleep(cfg.pollMs);
+        continue;
       }
       const waitUntil = Math.max(Number(state.backoffUntil || 0), Number(state.pausedUntil || 0));
       if (waitUntil > Date.now()) {
@@ -683,17 +795,10 @@ async function main() {
       }
       const now = Date.now();
       const rests = Number(state.backoffUntil || 0) > now;
-      if (rests || now - Number(state.lastHeartbeatAt || 0) >= 300_000) {
-        state.lastHeartbeatAt = now;
-        await reportHeartbeat(cfg.edgeBase, {
-          status: rests ? 'resting' : 'running',
-          ...(rests ? { restUntil: new Date(state.backoffUntil).toISOString() } : {}),
-          runId: state.runId,
-          collected: Number(state.collectedCount) || 0,
-          captchas: Number(state.captchaCount) || 0,
-          lastError: String(state.lastError || '').slice(0, 160),
-        }, workerId, cfg.workerSecret).catch(() => {});
+      if (rests || now - Number(state.lastHeartbeatAt || 0) >= 300_000 || place() !== toldPlace) {
+        await tellAlive();
       }
+      if (rests && Number(state.captchaCount) > blockTold) { blockTold = Number(state.captchaCount); await sendLog(ctx, 'blocked'); }
       saveLocalState(paths.state, state);
       if (cli.once) break;
     }
