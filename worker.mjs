@@ -37,11 +37,12 @@ import { lastLines, lastSeenAt, offNote } from './lib/report.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.5.0';
+export const WORKER_VERSION = '1.5.2';
 /** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
 const EMPTY_PAGES_MAX = 3;
 const ASK_EVERY_MS = 120_000;
 const LOG_EVERY_MS = 10 * 60_000; // unasked, the log goes out no more often than this: each one is a storage write
+const LOG_STEADY_MS = 30 * 60_000;
 const ASLEEP_MS = 15 * 60_000; // longer than the longest quiet wait
 const TASK_NAME = 'CatalogSyncWorkerV2';
 
@@ -105,12 +106,16 @@ export function appendLog(paths, line) {
   } catch { /* never stop collection on log failure */ }
 }
 
+/** A running worker touches its lock every minute. After a power cut the number in it may belong to another program by now. */
+const LOCK_DEAD_MS = 20 * 60_000;
+const touchLock = (lockPath) => { try { const t = new Date(); fs.utimesSync(lockPath, t, t); } catch { /* the next minute */ } };
+
 export function acquireLock(lockPath) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   try {
     if (fs.existsSync(lockPath)) {
       const oldPid = Number(fs.readFileSync(lockPath, 'utf8').trim());
-      if (oldPid && oldPid !== process.pid) {
+      if (oldPid && oldPid !== process.pid && Date.now() - fs.statSync(lockPath).mtimeMs < LOCK_DEAD_MS) {
         try { process.kill(oldPid, 0); return { ok: false, pid: oldPid }; } catch { /* dead */ }
       }
     }
@@ -572,9 +577,9 @@ export function selfCheck() {
   return Boolean(p?.title && Number(p.price) === 24.99 && zipOfDay('wv2-x') && buildIngestBody(p, 'wv2-x').workerVersion === WORKER_VERSION);
 }
 
-/** Sends the last lines when the owner asks, after a start and after a block. */
+/** Sends the last lines when the owner asks, after a start and a block, when it ends, and every half hour: they are there to read when the computer is off. */
 export async function sendLog(ctx, why, nowMs = Date.now()) {
-  if (why !== 'asked' && nowMs - Number(ctx.state.logSentAt || 0) < LOG_EVERY_MS) return false;
+  if (why !== 'asked' && why !== 'stop' && nowMs - Number(ctx.state.logSentAt || 0) < LOG_EVERY_MS) return false;
   ctx.state.logSentAt = nowMs;
   const send = ctx.postLog || postLog;
   return send(ctx.cfg.edgeBase, { version: WORKER_VERSION, why, at: new Date(nowMs).toISOString(), lines: lastLines(ctx.paths.log, ctx.cfg.workerSecret) }, ctx.workerId, ctx.cfg.workerSecret);
@@ -686,6 +691,8 @@ async function main() {
     }, workerId, cfg.workerSecret).catch(() => {});
   };
 
+  const lockBeat = setInterval(() => touchLock(paths.lock), 60_000);
+  lockBeat.unref();
   let running = true;
   const stop = () => { running = false; ctx.stopping = true; };
   process.on('SIGINT', stop);
@@ -799,6 +806,7 @@ async function main() {
         await tellAlive();
       }
       if (rests && Number(state.captchaCount) > blockTold) { blockTold = Number(state.captchaCount); await sendLog(ctx, 'blocked'); }
+      if (now - Number(state.logSentAt || 0) >= LOG_STEADY_MS) await sendLog(ctx, 'steady');
       saveLocalState(paths.state, state);
       if (cli.once) break;
     }
@@ -810,14 +818,17 @@ async function main() {
     ).catch(() => {});
     if (healthSrv) healthSrv.close();
     saveLocalState(paths.state, state);
+    clearInterval(lockBeat);
     releaseLock(paths.lock);
     log('STOP');
+    await Promise.race([sendLog(ctx, 'stop').catch(() => false), sleep(4000)]);
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
     console.error(err);
+    try { fs.appendFileSync(workerPaths(defaultDataDir()).log, `${new Date().toISOString()} FATAL ${String(err?.stack || err).slice(0, 380).replace(/\n\s*/g, ' | ')}\n`); } catch { /* nowhere to write */ }
     process.exitCode = 1;
   });
 }
