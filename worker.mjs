@@ -37,7 +37,7 @@ import { lastLines, lastSeenAt, offNote } from './lib/report.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MARKET = 'US';
-export const WORKER_VERSION = '1.5.2';
+export const WORKER_VERSION = '1.5.4';
 /** So many pages in a row without a product: the site shows something else to this line, and going on makes it worse. Right after a block, two are enough. */
 const EMPTY_PAGES_MAX = 3;
 const ASK_EVERY_MS = 120_000;
@@ -380,7 +380,7 @@ export async function runCycle(ctx) {
   // P2 fallback: when P1 is empty, prefetch up to 200 US candidates (price >= $3) via worker_v2 HMAC and drain locally.
   if (jobs.length === 0 && !ctx.dryRun && ctx.cfg.enableP2 !== false) {
     if (Array.isArray(ctx.p2Cache) && ctx.p2Cache.length > 0) {
-      const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
+      const fresh = ctx.p2Cache.filter((j) => !ctx.deadSet?.has(j.key) && !goneLately(state, j.asin) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
       jobs = fresh.slice(0, take);
       ctx.p2Cache = fresh.slice(take);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
@@ -396,7 +396,7 @@ export async function runCycle(ctx) {
       } else if (ctx.cfg.readToken) {
         rawP2 = await fetchRenderV2Candidates(cfg.edgeBase, ctx.cfg.readToken, 40).catch(() => []);
       }
-      const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
+      const fresh = rawP2.filter((j) => !ctx.deadSet?.has(j.key) && !goneLately(state, j.asin) && !isAlreadyFetched(j.asin, state, { force: j.force === true }));
       jobs = fresh.slice(0, take);
       if (Array.isArray(ctx.p2Cache)) ctx.p2Cache = fresh.slice(take);
       if (jobs.length > 0) laneUsed = 'p2_render_v2';
@@ -426,12 +426,14 @@ export async function runCycle(ctx) {
     const asin = String(job.asin || '').toUpperCase();
     const isP1 = !job.lane || job.lane === 'p1_urgent' || job.lane === 'detail';
     let out = read;
+    if (out.reason === 'http_404' && isGone(state, asin)) out = { status: 'failed_final', reason: 'gone' };
     if (out.reason === 'no_product_title') {
       state.emptyStreak = Number(state.emptyStreak || 0) + 1;
       if (state.emptyStreak >= (state.captchaStreak ? 2 : EMPTY_PAGES_MAX)) out = { status: 'captcha', reason: 'no_product' };
     } else if (out.parsed || out.reason === 'not_found') state.emptyStreak = 0;
     processed.push({ asin, status: out.status, reason: out.reason || '' });
     if (out.status === 'ok') {
+      state.goodAt = Date.now();
       const nextHash = productFingerprint(out.parsed);
       const prevHash = String(state?.fetched?.[asin]?.hash || '');
       // Unchanged delta skip (P3): skip redundant Edge POST & R2 put when core fields did not change.
@@ -492,7 +494,7 @@ export async function runCycle(ctx) {
       if (reasonStr.includes('halal_blocked')) {
         markFetched(asin, state, 'blocked:halal_blocked', job.attempts);
       } else {
-        if (reasonStr === 'not_found' && (Number(job.attempts) || 1) >= 2) {
+        if (reasonStr === 'gone' || (reasonStr === 'not_found' && (Number(job.attempts) || 1) >= 2)) {
           deadToReport.push(`${marketFor(ctx.netState?.market)}:${asin}`);
         }
         if (job.attempts >= (Number(cfg.maxAttempts) || 3)) markFetched(asin, state, `failed:${reasonStr}`, job.attempts);
@@ -575,6 +577,44 @@ export function selfCheck() {
   const page = `<html><body><span id="productTitle">Stainless Water Bottle 32 oz</span><div id="corePriceDisplay_desktop_feature_div"><span class="a-price"><span class="a-offscreen">$24.99</span></span></div></body></html>`;
   const p = parseProductPage(productUrl(asin), page);
   return Boolean(p?.title && Number(p.price) === 24.99 && zipOfDay('wv2-x') && buildIngestBody(p, 'wv2-x').workerVersion === WORKER_VERSION);
+}
+
+const GONE_AGAIN_MS = 3_600_000;
+const goneLately = (state, asin, now = Date.now()) => now - Number(state.gone?.[asin] || 0) < GONE_AGAIN_MS;
+/** A page that is not there (404). It is asked for once more an hour later; gone again, while other products were read in between, it is reported and nobody reads it again. */
+export function isGone(state, asin, now = Date.now()) {
+  const first = Number(state.gone?.[asin] || 0);
+  if (first && now - first >= GONE_AGAIN_MS && Number(state.goodAt || 0) > first) { delete state.gone[asin]; return true; }
+  const kept = Object.entries(state.gone || {}).filter(([, at]) => now - at < 48 * GONE_AGAIN_MS).slice(-2000);
+  state.gone = { ...Object.fromEntries(kept), [asin]: first && now - first < 48 * GONE_AGAIN_MS ? first : now };
+  return false;
+}
+
+/** The worker of before V2 on this Windows computer reads the same shop on the same line. Its folder stays; its program and its starts end. */
+export function endOldProgram(env = process.env, run = execFileSync) {
+  if (process.platform !== 'win32' && run === execFileSync) return false;
+  const dirs = [env.LOCALAPPDATA, env.ProgramData].filter(Boolean).map((d) => path.join(d, 'CatalogSyncService'));
+  const start = path.join(env.APPDATA || '', 'Microsoft/Windows/Start Menu/Programs/Startup/CatalogSyncService.vbs');
+  if (![start, ...dirs.map((d) => path.join(d, 'worker.mjs'))].some((f) => fs.existsSync(f))) return false;
+  const quiet = (file, args) => { try { run(file, args, { stdio: 'ignore', windowsHide: true, timeout: 30_000 }); } catch { /* it is not there, or it is not ours to end */ } };
+  for (const task of ['CatalogSyncServiceWatchdog', 'CatalogSyncService']) quiet('schtasks', ['/Delete', '/TN', task, '/F']);
+  for (const d of dirs) { try { fs.renameSync(path.join(d, 'worker.mjs'), path.join(d, 'worker.mjs.off')); } catch { /* not in this one */ } }
+  try { fs.unlinkSync(start); } catch { /* none */ }
+  const locks = dirs.map((d) => { try { return Number(fs.readFileSync(path.join(d, 'worker.lock'), 'utf8').trim()) || 0; } catch { return 0; } }).filter((n) => n > 0 && n !== process.pid);
+  // Only node, and only one whose command line is the old program's: a number in an old lock may belong to anything by now.
+  quiet('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -notmatch 'CatalogSyncWorkerV2' -and ($_.CommandLine -match 'CatalogSyncService' -or (@(${locks.join(',')}) -contains $_.ProcessId -and $_.CommandLine -match 'worker\.mjs')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`]);
+  return true;
+}
+
+const OLD_REST_MIN_MS = 3 * 3_600_000;
+/** A long rest that an older version earned with its own speed ends with the update, once it lasted three hours. Another block starts the long rest again. */
+export function endOldRest(state, now = Date.now()) {
+  const older = state.program !== WORKER_VERSION;
+  state.program = WORKER_VERSION;
+  const until = Number(state.backoffUntil || 0);
+  if (!older || until <= now || now - (until - nextCaptchaCooldownMs(state.captchaStreak)) < OLD_REST_MIN_MS) return false;
+  state.backoffUntil = 0;
+  return true;
 }
 
 /** Sends the last lines when the owner asks, after a start and a block, when it ends, and every half hour: they are there to read when the computer is off. */
@@ -700,6 +740,9 @@ async function main() {
   const awayNote = offNote(lastSeenAt(paths.log));
   if (awayNote) log(awayNote);
   log(`BOOT workerId=${workerId} edge=${cfg.edgeBase} version=${WORKER_VERSION} dryRun=${dryRun}`);
+  if (endOldProgram()) log('OLD_PROGRAM_ENDED');
+  if (endOldRest(state)) log('OLD_REST_ENDED');
+  saveLocalState(paths.state, state);
   const healthSrv = startHealthServer(process.env.PORT, state, workerId);
   // Stagger start across 50-100+ machines to avoid simultaneous spikes.
   if (!cli.once && process.env.DISABLE_START_JITTER !== '1') {
